@@ -10,18 +10,22 @@ See https://help.aliyun.com/zh/model-studio/billing-for-model-studio
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from types import MappingProxyType
 from typing import Final
 
 from litellm.litellm_core_utils.llm_cost_calc.tiered_pricing import select_tier_for_input, tier_rate
 from litellm.litellm_core_utils.llm_cost_calc.utils import (
     TokenRates,
     apply_off_peak_pricing,
+    calculate_cache_writing_cost,
     parse_completion_tokens_details,
     parse_prompt_tokens_details,
     resolve_explicit_cache_read_cost_rate,
 )
-from litellm.types.utils import ModelInfo, Usage
+from litellm.types.utils import CacheCreationTokenDetails, ModelInfo, Usage
 from litellm.utils import get_model_info
+
+_ONE_HOUR_CACHE_WRITE_RATE_KEY: Final = "cache_creation_input_token_cost_above_1hr"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +33,7 @@ class TokenBreakdown:
     text_tokens: int
     cached_tokens: int
     cache_creation_tokens: int
+    cache_creation_token_details: CacheCreationTokenDetails | None
     completion_tokens: int
     reasoning_tokens: int
 
@@ -50,6 +55,7 @@ def _extract_token_breakdown(usage: Usage) -> TokenBreakdown:
         text_tokens=text_tokens,
         cached_tokens=cached_tokens,
         cache_creation_tokens=cache_creation_tokens,
+        cache_creation_token_details=prompt_details["cache_creation_token_details"],
         completion_tokens=completion_tokens,
         reasoning_tokens=reasoning_tokens,
     )
@@ -98,11 +104,25 @@ def _tier_rates(model_info: ModelInfo, tier: Mapping[str, object]) -> TokenRates
     )
 
 
+def _with_one_hour_cache_write_rate(rates: TokenRates, source: Mapping[str, object]) -> TokenRates:
+    one_hour_rate: Final = (
+        rates.cache_creation_rate
+        if source.get(_ONE_HOUR_CACHE_WRITE_RATE_KEY) is None
+        else tier_rate(source, _ONE_HOUR_CACHE_WRITE_RATE_KEY)
+    )
+    return replace(rates, cache_creation_rates_by_ttl=MappingProxyType({"1hr": one_hour_rate}))
+
+
 def _bill(breakdown: TokenBreakdown, rates: TokenRates) -> tuple[float, float]:
     prompt_cost: Final = (
         (breakdown.text_tokens * rates.input_rate)
         + (breakdown.cached_tokens * rates.cache_read_rate)
-        + (breakdown.cache_creation_tokens * rates.cache_creation_rate)
+        + calculate_cache_writing_cost(
+            breakdown.cache_creation_tokens,
+            breakdown.cache_creation_token_details,
+            rates.cache_creation_rate,
+            rates.cache_creation_rates_by_ttl,
+        )
     )
     completion_cost: Final = (breakdown.completion_tokens * rates.output_rate) + (
         breakdown.reasoning_tokens * rates.billed_reasoning_rate
@@ -141,7 +161,10 @@ def cost_per_token(
         else None
     )
     standard_rates: Final = _flat_rates(model_info) if tier is None else _tier_rates(model_info, tier)
-    rates: Final = apply_off_peak_pricing(model_info, current_time, standard_rates)
+    rates: Final = _with_one_hour_cache_write_rate(
+        apply_off_peak_pricing(model_info, current_time, standard_rates),
+        model_info if tier is None else tier,
+    )
     explicit_cache_read_rate: Final = resolve_explicit_cache_read_cost_rate(
         model_info=model_info,
         usage=usage,

@@ -834,6 +834,107 @@ class TestDashscopeCostCalculator:
 
         assert math.isclose(prompt_cost, expected_prompt_cost, rel_tol=1e-10)
 
+    @staticmethod
+    def _ttl_cache_write_usage(five_minute_tokens: int, one_hour_tokens: int) -> Usage:
+        cache_write_tokens = five_minute_tokens + one_hour_tokens
+        return Usage(
+            prompt_tokens=cache_write_tokens + 16,
+            completion_tokens=2,
+            total_tokens=cache_write_tokens + 18,
+            prompt_tokens_details={
+                "cached_tokens": 0,
+                "cache_type": "ephemeral",
+                "cache_creation_input_tokens": cache_write_tokens,
+                "cache_write_tokens": cache_write_tokens,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": five_minute_tokens,
+                    "ephemeral_1h_input_tokens": one_hour_tokens,
+                },
+                "text_tokens": cache_write_tokens + 16,
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("five_minute_tokens", "one_hour_tokens"),
+        [(0, 7877), (2000, 5877), (7877, 0)],
+    )
+    def test_dashscope_one_hour_cache_writes_bill_at_the_one_hour_rate(
+        self, five_minute_tokens: int, one_hour_tokens: int
+    ):
+        """
+        Regression (#52261): DashScope reports the 5m/1h cache write split under
+        prompt_tokens_details.cache_creation, and 1h writes were billed at the 5m rate.
+        """
+        litellm.model_cost["dashscope/qwen-ttl-cache-write-test"] = {
+            "litellm_provider": "dashscope",
+            "mode": "chat",
+            "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 4.5e-06,
+            "cache_read_input_token_cost": 7.5e-08,
+            "cache_creation_input_token_cost": 1.875e-06,
+            "cache_creation_input_token_cost_above_1hr": 3e-06,
+        }
+
+        prompt_cost, completion_cost = dashscope_cost_per_token(
+            model="qwen-ttl-cache-write-test",
+            usage=self._ttl_cache_write_usage(five_minute_tokens, one_hour_tokens),
+        )
+
+        assert math.isclose(
+            prompt_cost,
+            (16 * 1.5e-06) + (five_minute_tokens * 1.875e-06) + (one_hour_tokens * 3e-06),
+            rel_tol=1e-10,
+        )
+        assert math.isclose(completion_cost, 2 * 4.5e-06, rel_tol=1e-10)
+
+    def test_dashscope_one_hour_cache_writes_without_a_one_hour_rate_bill_at_the_write_rate(self):
+        litellm.model_cost["dashscope/qwen-no-ttl-rate-test"] = {
+            "litellm_provider": "dashscope",
+            "mode": "chat",
+            "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 4.5e-06,
+            "cache_creation_input_token_cost": 1.875e-06,
+        }
+
+        prompt_cost, _ = dashscope_cost_per_token(
+            model="qwen-no-ttl-rate-test", usage=self._ttl_cache_write_usage(1000, 4000)
+        )
+
+        assert math.isclose(prompt_cost, (16 * 1.5e-06) + (5000 * 1.875e-06), rel_tol=1e-10)
+
+    @pytest.mark.parametrize(
+        ("tier_one_hour_rate", "expected_one_hour_rate"),
+        [({"cache_creation_input_token_cost_above_1hr": "1.6e-06"}, 1.6e-06), ({}, 1e-06)],
+    )
+    def test_dashscope_tiered_one_hour_cache_writes_bill_at_the_selected_tiers_rate(
+        self, tier_one_hour_rate: dict[str, str], expected_one_hour_rate: float
+    ):
+        self._register_tiered_model(
+            "dashscope/qwen-tiered-ttl-cache-write-test",
+            [
+                {
+                    "range": [0, 32000],
+                    "input_cost_per_token": 8e-07,
+                    "cache_creation_input_token_cost": 1e-06,
+                    "output_cost_per_token": 2e-06,
+                    **tier_one_hour_rate,
+                },
+                {
+                    "range": [32000, 128000],
+                    "input_cost_per_token": 1.6e-06,
+                    "cache_creation_input_token_cost": 2e-06,
+                    "cache_creation_input_token_cost_above_1hr": 3.2e-06,
+                    "output_cost_per_token": 4e-06,
+                },
+            ],
+        )
+
+        prompt_cost, _ = dashscope_cost_per_token(
+            model="qwen-tiered-ttl-cache-write-test", usage=self._ttl_cache_write_usage(1000, 4000)
+        )
+
+        assert math.isclose(prompt_cost, (16 * 8e-07) + (1000 * 1e-06) + (4000 * expected_one_hour_rate), rel_tol=1e-10)
+
     def test_dashscope_tier_without_an_output_rate_bills_the_model_rate(self):
         """
         Regression: a tier declaring only an input rate served every completion for free,
@@ -1201,6 +1302,20 @@ class TestDashscopeCostCalculator:
             model="qwen-cache-creation-off-peak-test", usage=usage, current_time=self.OUTSIDE_WINDOW
         )
         assert math.isclose(peak_prompt_cost, (600 * 2.4e-06) + (300 * 2e-07) + (100 * 3e-06), rel_tol=1e-10)
+
+    def test_dashscope_off_peak_write_rate_covers_one_hour_writes_without_a_one_hour_rate(self):
+        self._register_off_peak_flat_model(
+            "dashscope/qwen-ttl-cache-write-off-peak-test",
+            {"hours_utc": self.OFF_PEAK_WINDOW, "cache_creation_input_token_cost": 1.5e-06},
+        )
+
+        prompt_cost, _ = dashscope_cost_per_token(
+            model="qwen-ttl-cache-write-off-peak-test",
+            usage=self._ttl_cache_write_usage(1000, 4000),
+            current_time=self.INSIDE_WINDOW,
+        )
+
+        assert math.isclose(prompt_cost, (16 * 2.4e-06) + (5000 * 1.5e-06), rel_tol=1e-10)
 
     def test_dashscope_off_peak_reasoning_and_cache_creation_rates_override_the_selected_tier(self):
         self._register_tiered_model(

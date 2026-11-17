@@ -1991,6 +1991,18 @@ class PromptTokensDetailsWrapper(
                 )
             )
         )
+        nested_cache_creation: Final = extra_fields.get("cache_creation") if extra_fields is not None else None
+        nested_cache_creation_split: Final = (
+            {
+                field_name: value
+                for field_name, value in nested_cache_creation.items()
+                if field_name in CacheCreationTokenDetails.model_fields and isinstance(value, int)
+            }
+            if isinstance(nested_cache_creation, dict)
+            else {}
+        )
+        if self.cache_creation_token_details is None and nested_cache_creation_split:
+            self.cache_creation_token_details = CacheCreationTokenDetails(**nested_cache_creation_split)
         if self.character_count is None:
             del self.character_count
         if self.image_count is None:
